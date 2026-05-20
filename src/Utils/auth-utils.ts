@@ -1,7 +1,6 @@
 import NodeCache from '@cacheable/node-cache'
 import { Boom } from '@hapi/boom'
 import { AsyncLocalStorage } from 'async_hooks'
-import { Mutex } from 'async-mutex'
 import { randomBytes } from 'crypto'
 import { DEFAULT_CACHE_TTLS } from '../Defaults'
 import type {
@@ -47,7 +46,16 @@ const lockKeyForRef = (namespace: string, id: string): string => `${namespace} $
 const lockKeyForRecord = (r: RecordRef): string => lockKeyForRef(r.type, r.id)
 
 /**
- * Adds caching capability to a SignalKeyStore
+ * Adds caching capability to a SignalKeyStore.
+ *
+ * Stage 4 semantics:
+ *   - write-through with `store.set` FIRST, cache update only after success
+ *     (H6 closure — a failed durable write never leaves the cache holding an
+ *     uncommitted value);
+ *   - the global `cacheMutex` is replaced with per-record locking via the
+ *     shared LockManager, so different-record reads and writes can proceed in
+ *     parallel. The previous single-mutex serialized the entire cache surface.
+ *
  * @param store the store to add caching to
  * @param logger to log trace events
  * @param _cache cache store to use
@@ -65,8 +73,7 @@ export function makeCacheableSignalKeyStore(
 			deleteOnExpire: true
 		})
 
-	// Mutex for protecting cache operations
-	const cacheMutex = new Mutex()
+	const cacheLocks = makeLockManager()
 
 	function getUniqueId(type: string, id: string) {
 		return `${type}.${id}`
@@ -74,47 +81,72 @@ export function makeCacheableSignalKeyStore(
 
 	return {
 		async get(type, ids) {
-			return cacheMutex.runExclusive(async () => {
-				const data: { [_: string]: SignalDataTypeMap[typeof type] } = {}
-				const idsToFetch: string[] = []
+			const data: { [_: string]: SignalDataTypeMap[typeof type] } = {}
+			const idsToFetch: string[] = []
 
-				for (const id of ids) {
-					const item = (await cache.get<SignalDataTypeMap[typeof type]>(getUniqueId(type, id))) as any
-					if (typeof item !== 'undefined') {
-						data[id] = item
-					} else {
-						idsToFetch.push(id)
-					}
-				}
-
-				if (idsToFetch.length) {
-					logger?.trace({ items: idsToFetch.length }, 'loading from store')
-					const fetched = await store.get(type, idsToFetch)
-					for (const id of idsToFetch) {
-						const item = fetched[id]
-						if (item) {
+			// Per-record locking for the read path. The lock scope is just the
+			// cache `get` — point reads on distinct records proceed in parallel.
+			await Promise.all(
+				ids.map(id =>
+					cacheLocks.withLock({ namespace: type, id }, async () => {
+						const item = (await cache.get<SignalDataTypeMap[typeof type]>(getUniqueId(type, id))) as any
+						if (typeof item !== 'undefined') {
 							data[id] = item
-							// eslint-disable-next-line @typescript-eslint/no-unnecessary-type-assertion
-							await cache.set(getUniqueId(type, id), item as SignalDataTypeMap[keyof SignalDataTypeMap])
+						} else {
+							idsToFetch.push(id)
 						}
-					}
-				}
+					})
+				)
+			)
 
-				return data
-			})
+			if (idsToFetch.length) {
+				logger?.trace({ items: idsToFetch.length }, 'loading from store')
+				const fetched = await store.get(type, idsToFetch)
+				// Populate cache + result under per-record locks so a concurrent
+				// `set` cannot race with this fetched value being written back.
+				await Promise.all(
+					idsToFetch.map(id =>
+						cacheLocks.withLock({ namespace: type, id }, async () => {
+							const item = fetched[id]
+							if (item) {
+								data[id] = item
+								// eslint-disable-next-line @typescript-eslint/no-unnecessary-type-assertion
+								await cache.set(getUniqueId(type, id), item as SignalDataTypeMap[keyof SignalDataTypeMap])
+							}
+						})
+					)
+				)
+			}
+
+			return data
 		},
 		async set(data) {
-			return cacheMutex.runExclusive(async () => {
-				let keys = 0
+			// Collect every (type, id) touched by this write so we can hold the
+			// full set of per-record locks across the durable write AND the
+			// cache update. Using `withLocks` (sorted, dedup'd) prevents
+			// deadlock against concurrent overlapping `set` calls.
+			const refs: { namespace: string; id: string }[] = []
+			for (const type in data) {
+				for (const id in data[type as keyof SignalDataTypeMap]) {
+					refs.push({ namespace: type, id })
+				}
+			}
+
+			await cacheLocks.withLocks(refs, async () => {
+				// H6 fix: durable store FIRST. If it throws the cache is
+				// untouched, so a subsequent `get` does not return an
+				// uncommitted value.
+				await store.set(data)
+
+				let updated = 0
 				for (const type in data) {
 					for (const id in data[type as keyof SignalDataTypeMap]) {
 						await cache.set(getUniqueId(type, id), data[type as keyof SignalDataTypeMap]![id]!)
-						keys += 1
+						updated += 1
 					}
 				}
 
-				logger?.trace({ keys }, 'updated cache')
-				await store.set(data)
+				logger?.trace({ keys: updated }, 'updated cache after durable write')
 			})
 		},
 		async clear() {
@@ -122,8 +154,8 @@ export function makeCacheableSignalKeyStore(
 			await store.clear?.()
 		},
 		// Enumeration cannot be satisfied from the sparse in-memory cache — pass through.
-		// Bypasses the cache mutex deliberately: a long-running enumeration must not
-		// block point reads/writes for the duration of a full-store walk.
+		// A long-running enumeration must not block point reads/writes for the
+		// duration of a full-store walk.
 		...(store.list
 			? {
 					list: <T extends keyof SignalDataTypeMap>(type: T) => store.list!(type)
