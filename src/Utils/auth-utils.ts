@@ -234,22 +234,23 @@ export const addTransactionCapability = (
 			const ctx = txStorage.getStore()
 
 			if (!ctx) {
-				// No transaction — hold one per-type lock across validate + write so
-				// pre-key deletion validation reads the same store state that the
-				// write will observe (H2 fix).
+				// No transaction — hold one lock per affected type across the
+				// pre-key validation read AND the durable write, and issue a
+				// SINGLE `state.set(data)` covering every type. This closes:
+				//   - H2: validation and write see the same store snapshot;
+				//   - H3: cross-type atomicity. A caller passing
+				//         `{ session, 'identity-key' }` cannot have one type
+				//         commit while the other fails — readers never observe
+				//         torn cross-type state at this layer.
 				const types = Object.keys(data) as Array<keyof SignalDataTypeMap>
-				await Promise.all(
-					types.map(type =>
-						locks.withLock({ namespace: '__type__', id: type }, async () => {
-							if (type === 'pre-key') {
-								await preKeyManager.validateDeletions(data, type)
-							}
+				const lockRefs = types.map(type => ({ namespace: '__type__', id: type }))
+				await locks.withLocks(lockRefs, async () => {
+					if ('pre-key' in data) {
+						await preKeyManager.validateDeletions(data, 'pre-key' as keyof SignalDataTypeMap)
+					}
 
-							const typeData = { [type]: data[type] } as SignalDataSet
-							await state.set(typeData)
-						})
-					)
-				)
+					await state.set(data)
+				})
 				return
 			}
 
